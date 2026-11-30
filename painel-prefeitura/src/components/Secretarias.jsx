@@ -21,9 +21,12 @@ import {
 const ESTADO_INICIAL_NOVA_SEC = {
   nome: '',
   responsavel: '',
+  email: '',
   telefone: '',
   status: 'Ativo'
 };
+
+const emailValido = (valor) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(valor || '').trim());
 
 const formatarTelefone = (valor) => {
   const digitos = valor.replace(/\D/g, '').slice(0, 11);
@@ -46,10 +49,12 @@ export default function Secretarias({ secretarias, setSecretarias }) {
   const [modalNova, setModalNova] = useState(false);
   const [novaSec, setNovaSec] = useState(ESTADO_INICIAL_NOVA_SEC);
   const [erroTelefoneNova, setErroTelefoneNova] = useState('');
+  const [erroEmailNova, setErroEmailNova] = useState('');
 
   const [modalEditar, setModalEditar] = useState(false);
   const [secEditando, setSecEditando] = useState(null);
   const [erroTelefoneEditar, setErroTelefoneEditar] = useState('');
+  const [erroEmailEditar, setErroEmailEditar] = useState('');
 
   const [modalExcluir, setModalExcluir] = useState(false);
   const [secExcluindo, setSecExcluindo] = useState(null);
@@ -73,12 +78,14 @@ export default function Secretarias({ secretarias, setSecretarias }) {
   const abrirModalNova = () => {
     setNovaSec(ESTADO_INICIAL_NOVA_SEC);
     setErroTelefoneNova('');
+    setErroEmailNova('');
     setModalNova(true);
   };
 
   const fecharModalNova = () => {
     setNovaSec(ESTADO_INICIAL_NOVA_SEC);
     setErroTelefoneNova('');
+    setErroEmailNova('');
     setModalNova(false);
   };
 
@@ -88,6 +95,12 @@ export default function Secretarias({ secretarias, setSecretarias }) {
   const handleCriarSecretaria = (e) => {
     e.preventDefault();
     setErroTelefoneNova('');
+    setErroEmailNova('');
+
+    if (!emailValido(novaSec.email)) {
+      setErroEmailNova('Informe um e-mail válido (ex: saude@sertao.rs.gov.br).');
+      return;
+    }
 
     const digitosTelefone = novaSec.telefone.replace(/\D/g, '');
     if (digitosTelefone.length < 10 || digitosTelefone.length > 11) {
@@ -99,6 +112,7 @@ export default function Secretarias({ secretarias, setSecretarias }) {
       id: Date.now(),
       nome: novaSec.nome.trim(),
       responsavel: novaSec.responsavel.trim(),
+      email: novaSec.email.trim().toLowerCase(),
       telefone: novaSec.telefone,
       status: novaSec.status,
       equipe: []
@@ -110,6 +124,12 @@ export default function Secretarias({ secretarias, setSecretarias }) {
   const handleSalvarEdicao = (e) => {
     e.preventDefault();
     setErroTelefoneEditar('');
+    setErroEmailEditar('');
+
+    if (!emailValido(secEditando.email)) {
+      setErroEmailEditar('Informe um e-mail válido (ex: saude@sertao.rs.gov.br).');
+      return;
+    }
 
     const digitosTelefone = String(secEditando.telefone || '').replace(/\D/g, '');
     if (digitosTelefone.length < 10 || digitosTelefone.length > 11) {
@@ -118,7 +138,16 @@ export default function Secretarias({ secretarias, setSecretarias }) {
     }
 
     setSecretarias(prev =>
-      prev.map(s => (s.id === secEditando.id ? { ...s, ...secEditando, equipe: s.equipe } : s))
+      prev.map(s =>
+        s.id === secEditando.id
+          ? {
+              ...s,
+              ...secEditando,
+              email: secEditando.email.trim().toLowerCase(),
+              equipe: s.equipe
+            }
+          : s
+      )
     );
     setModalEditar(false);
   };
@@ -255,6 +284,7 @@ export default function Secretarias({ secretarias, setSecretarias }) {
                         onClick={() => {
                           setSecEditando({ ...sec });
                           setErroTelefoneEditar('');
+                          setErroEmailEditar('');
                           setModalEditar(true);
                           setMenuAtivo(null);
                         }}
@@ -379,6 +409,25 @@ export default function Secretarias({ secretarias, setSecretarias }) {
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">
+                  E-mail <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={novaSec.email}
+                  onChange={e => {
+                    setNovaSec({ ...novaSec, email: e.target.value });
+                    if (erroEmailNova) setErroEmailNova('');
+                  }}
+                  className={`w-full p-2.5 bg-white border rounded-lg text-sm text-slate-900 placeholder:text-slate-500 focus:ring-2 focus:outline-none ${erroEmailNova ? 'border-red-500 focus:ring-red-500' : 'border-slate-300 focus:ring-[#2563eb] focus:border-[#2563eb]'}`}
+                  placeholder="secretaria@sertao.rs.gov.br"
+                />
+                {erroEmailNova && (
+                  <p className="text-xs text-red-600 font-medium mt-1">{erroEmailNova}</p>
+                )}
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">
                   Telefone Principal <span className="text-red-500">*</span>
                 </label>
                 <input
@@ -445,6 +494,23 @@ export default function Secretarias({ secretarias, setSecretarias }) {
                   onChange={e => setSecEditando({ ...secEditando, responsavel: e.target.value })}
                   className="w-full p-2.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-500 focus:ring-2 focus:ring-[#2563eb] focus:border-[#2563eb] focus:outline-none"
                 />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">E-mail</label>
+                <input
+                  type="email"
+                  required
+                  value={secEditando.email || ''}
+                  onChange={e => {
+                    setSecEditando({ ...secEditando, email: e.target.value });
+                    if (erroEmailEditar) setErroEmailEditar('');
+                  }}
+                  className={`w-full p-2.5 bg-white border rounded-lg text-sm text-slate-900 placeholder:text-slate-500 focus:ring-2 focus:outline-none ${erroEmailEditar ? 'border-red-500 focus:ring-red-500' : 'border-slate-300 focus:ring-[#2563eb] focus:border-[#2563eb]'}`}
+                  placeholder="secretaria@sertao.rs.gov.br"
+                />
+                {erroEmailEditar && (
+                  <p className="text-xs text-red-600 font-medium mt-1">{erroEmailEditar}</p>
+                )}
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Telefone Principal</label>
