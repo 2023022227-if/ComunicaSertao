@@ -9,7 +9,8 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.schemas import CategoriaProblema, StatusOcorrencia
-from app.models import OcorrenciaModel
+from app.models import OcorrenciaModel, ClienteModel
+from app.clientes import obter_ou_criar_cliente, buscar_cliente_por_telefone, normalizar_telefone
 
 
 class EstadoConversa(str, Enum):
@@ -19,7 +20,10 @@ class EstadoConversa(str, Enum):
     AGUARDANDO_NOME = "aguardando_nome"
     AGUARDANDO_CATEGORIA = "aguardando_categoria"
     AGUARDANDO_DESCRICAO = "aguardando_descricao"
-    AGUARDANDO_LOCALIZACAO = "aguardando_localizacao"
+    AGUARDANDO_RUA = "aguardando_rua"
+    AGUARDANDO_NUMERO = "aguardando_numero"
+    AGUARDANDO_BAIRRO = "aguardando_bairro"
+    AGUARDANDO_REFERENCIA = "aguardando_referencia"
     AGUARDANDO_FOTO = "aguardando_foto"
     FINALIZADO = "finalizado"
 
@@ -47,7 +51,10 @@ def obter_ou_criar_sessao(telefone: str) -> dict:
                 "cidadao_telefone": telefone,
                 "categoria": None,
                 "descricao": "",
-                "localizacao": "",
+                "rua": "",
+                "numero": "",
+                "bairro": "",
+                "complemento": "",
                 "fotos": []
             }
         }
@@ -163,6 +170,21 @@ def processar_mensagem(
     # ETAPA 1.5: Escolha entre Novo Chamado (1) ou Consultar Protocolo (2)
     elif estado == EstadoConversa.AGUARDANDO_OPCAO_INICIAL:
         if texto_limpo == "1" or texto_limpo.lower() in ["novo", "relatar", "abrir"]:
+            # Cliente que já abriu chamado antes: reaproveita o nome do cadastro
+            cliente_existente = buscar_cliente_por_telefone(db_session, telefone) if db_session is not None else None
+            if cliente_existente:
+                dados["cidadao_nome"] = cliente_existente.nome
+                sessao["estado"] = EstadoConversa.AGUARDANDO_CATEGORIA
+                return (
+                    f"Que bom falar com você de novo, *{cliente_existente.nome}*! 📝\n\n"
+                    "Qual é o tipo de problema que você gostaria de relatar? Digite o *número* da opção correspondente:\n\n"
+                    "1️⃣ - 💡 Iluminação Pública\n"
+                    "2️⃣ - 🕳️ Pavimentação (buracos na via)\n"
+                    "3️⃣ - 🧹 Limpeza Urbana\n"
+                    "4️⃣ - 🚰 Água e Esgoto\n"
+                    "5️⃣ - 🌳 Poda de Árvores\n"
+                    "6️⃣ - 📌 Outros"
+                )
             sessao["estado"] = EstadoConversa.AGUARDANDO_NOME
             return (
                 "Perfeito! Vamos registrar a sua solicitação. 📝\n\n"
@@ -172,8 +194,8 @@ def processar_mensagem(
             sessao["estado"] = EstadoConversa.AGUARDANDO_PROTOCOLO
             dica_protocolos = ""
             if db_session is not None:
-                meus_chamados = db_session.query(OcorrenciaModel).filter(
-                    OcorrenciaModel.cidadao_telefone == telefone
+                meus_chamados = db_session.query(OcorrenciaModel).join(ClienteModel).filter(
+                    ClienteModel.telefone == normalizar_telefone(telefone)
                 ).order_by(OcorrenciaModel.id.desc()).limit(3).all()
                 if meus_chamados:
                     lista_codigos = ", ".join([f"`{c.protocolo}`" for c in meus_chamados])
@@ -246,19 +268,49 @@ def processar_mensagem(
             return "Por favor, forneça mais detalhes sobre o problema para que a prefeitura possa entender melhor:"
 
         dados["descricao"] = texto_limpo
-        sessao["estado"] = EstadoConversa.AGUARDANDO_LOCALIZACAO
+        sessao["estado"] = EstadoConversa.AGUARDANDO_RUA
 
         return (
             "Entendido! 📝\n\n"
-            "Onde fica esse problema? Por favor, informe o *Bairro, Rua e um Ponto de Referência* em Sertão:"
+            "Agora vamos anotar *onde fica o problema* (o local da ocorrência, não a sua casa).\n\n"
+            "Qual é o nome da *rua ou avenida*?"
         )
 
-    # ETAPA 5: Recebendo a Localização
-    elif estado == EstadoConversa.AGUARDANDO_LOCALIZACAO:
+    # ETAPA 5: Endereço do problema, uma informação por vez (rua, número, bairro, referência)
+    elif estado == EstadoConversa.AGUARDANDO_RUA:
         if len(texto_limpo) < 3:
-            return "Por favor, informe a rua ou um ponto de referência para localizarmos o local:"
+            return "Por favor, informe o nome da rua ou avenida onde fica o problema:"
 
-        dados["localizacao"] = texto_limpo
+        dados["rua"] = texto_limpo
+        sessao["estado"] = EstadoConversa.AGUARDANDO_NUMERO
+        return (
+            "Qual é o *número* mais próximo do local?\n"
+            "Se não houver número, digite *S/N*."
+        )
+
+    elif estado == EstadoConversa.AGUARDANDO_NUMERO:
+        if len(texto_limpo) > 10:
+            return "Por favor, informe só o número (ex.: 420) ou digite *S/N* se não houver:"
+
+        dados["numero"] = "s/n" if texto_limpo.lower() in ["s/n", "sn", "sem numero", "sem número"] else texto_limpo
+        sessao["estado"] = EstadoConversa.AGUARDANDO_BAIRRO
+        return "Em qual *bairro* fica o problema?"
+
+    elif estado == EstadoConversa.AGUARDANDO_BAIRRO:
+        if len(texto_limpo) < 2:
+            return "Por favor, informe o nome do bairro:"
+
+        dados["bairro"] = texto_limpo
+        sessao["estado"] = EstadoConversa.AGUARDANDO_REFERENCIA
+        return (
+            "Quer informar um *ponto de referência*? (exemplo: _em frente à praça_)\n\n"
+            "Se não quiser, digite *PULAR*."
+        )
+
+    elif estado == EstadoConversa.AGUARDANDO_REFERENCIA:
+        if texto_limpo.lower() not in ["pular", "não", "nao", "sem referencia", "sem referência"]:
+            dados["complemento"] = texto_limpo[:150]
+
         sessao["estado"] = EstadoConversa.AGUARDANDO_FOTO
 
         return (
@@ -283,17 +335,25 @@ def processar_mensagem(
         fotos_str = ",".join(dados["fotos"]) if dados["fotos"] else ""
 
         # Persistência no Banco de Dados Relacional (SQLite/PostgreSQL)
+        local_texto = f"{dados['rua']}, {dados['numero']} - {dados['bairro']}, Sertão/RS"
         if db_session is not None:
             total = db_session.query(OcorrenciaModel).count() + 1
             protocolo = f"CMS-2026-{total:04d}"
-            
+
+            # Tabela clientes: reaproveita o cliente do telefone ou cria um novo
+            cliente = obter_ou_criar_cliente(db_session, dados["cidadao_nome"], dados["cidadao_telefone"])
+
             nova_entidade = OcorrenciaModel(
                 protocolo=protocolo,
-                cidadao_nome=dados["cidadao_nome"],
-                cidadao_telefone=dados["cidadao_telefone"],
+                cliente_id=cliente.id,
                 categoria=dados["categoria"].value if hasattr(dados["categoria"], "value") else str(dados["categoria"]),
                 descricao=dados["descricao"],
-                localizacao=dados["localizacao"],
+                rua=dados["rua"],
+                numero=dados["numero"],
+                bairro=dados["bairro"],
+                complemento=dados["complemento"] or None,
+                cidade="Sertão",
+                estado="RS",
                 fotos=fotos_str,
                 status=StatusOcorrencia.PENDENTE.value,
                 prioridade="MÉDIA"
@@ -301,6 +361,7 @@ def processar_mensagem(
             db_session.add(nova_entidade)
             db_session.commit()
             db_session.refresh(nova_entidade)
+            local_texto = nova_entidade.localizacao
 
         # Suporte legado para lista em memória
         if db_ocorrencias_ref is not None:
@@ -316,7 +377,7 @@ def processar_mensagem(
                 "cidadao_telefone": dados["cidadao_telefone"],
                 "categoria": dados["categoria"],
                 "descricao": dados["descricao"],
-                "localizacao": dados["localizacao"],
+                "localizacao": local_texto,
                 "fotos": dados["fotos"],
                 "status": StatusOcorrencia.PENDENTE.value,
                 "prioridade": "MÉDIA",
@@ -330,7 +391,7 @@ def processar_mensagem(
             f"📋 *Protocolo:* `{protocolo}`\n"
             f"👤 *Cidadão:* {dados['cidadao_nome']}\n"
             f"🛠️ *Tipo:* {dados['categoria'].value}\n"
-            f"📍 *Local:* {dados['localizacao']}\n"
+            f"📍 *Local:* {local_texto}\n"
             f"🕒 *Status:* Pendente\n\n"
             "Guarde o seu número de protocolo! Você pode consultar o andamento a qualquer momento por aqui.\n"
             "Agradecemos a sua colaboração para tornar Sertão uma cidade cada vez melhor! 🤝"

@@ -3,25 +3,13 @@ import { EyeOff, Eye, AlertCircle, ShieldCheck } from 'lucide-react';
 import brasaoSertao from '../assets/brasao-sertao.jpg';
 import { autenticarFuncionario } from '../api';
 
-const STORAGE_USUARIOS_KEY = 'comunica_sertao_usuarios';
 const REGEX_EMAIL_COMPLETO = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const REGEX_SENHA_FORTE = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/;
-
-const carregarUsuariosDoStorage = () => {
-  try {
-    const salvo = localStorage.getItem(STORAGE_USUARIOS_KEY);
-    const parsed = salvo ? JSON.parse(salvo) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-};
 
 export default function Login({
   onLogin,
   onGoToCadastro,
   onGoToEsqueceuSenha,
-  usuariosCadastrados = [],
   emailInicial = ''
 }) {
   const [mostrarSenha, setMostrarSenha] = useState(false);
@@ -49,37 +37,23 @@ export default function Login({
       return;
     }
 
-    // Tentar autenticar primeiro no Backend FastAPI / SQLite
+    // A entrada só é liberada se o servidor confirmar o e-mail e a senha.
     try {
       const respApi = await autenticarFuncionario(email.trim(), senha);
-      if (respApi) {
-        onLogin({
-          nome: respApi.nome || 'Servidor Municipal',
-          email: respApi.email || email.trim(),
-          cargo: respApi.cargo || 'Administrador',
-          departamento: respApi.secretaria || 'Prefeitura de Sertão'
-        });
-        return;
-      }
+      const funcionario = respApi.funcionario || {};
+      onLogin({
+        nome: funcionario.nome || 'Servidor Municipal',
+        email: funcionario.email || email.trim(),
+        cargo: funcionario.cargo || 'Servidor Municipal',
+        departamento: 'Prefeitura de Sertão'
+      });
     } catch (errApi) {
-      // Se a API retornar erro de credenciais ou não conectar, continua para validação local
+      if (errApi instanceof TypeError) {
+        setErro('Não foi possível conectar ao servidor. Tente de novo em instantes.');
+      } else {
+        setErro(errApi.message || 'E-mail institucional ou senha incorretos.');
+      }
     }
-
-    const emailNormalizado = email.trim().toLowerCase();
-    const listaCombinada = [...carregarUsuariosDoStorage(), ...usuariosCadastrados];
-    const cadastrado = [...listaCombinada]
-      .reverse()
-      .find((u) => String(u.email || '').trim().toLowerCase() === emailNormalizado);
-
-    if (cadastrado) {
-      onLogin(cadastrado);
-      return;
-    }
-
-    onLogin({
-      email: email.trim(),
-      naoCadastrado: true
-    });
   };
 
   const emailInvalido = Boolean(

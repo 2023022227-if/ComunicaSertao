@@ -1,15 +1,17 @@
-from fastapi import FastAPI, HTTPException, Depends, File, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from typing import List
+from typing import List, Optional
 from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import func, text
 import os
+import re
+import secrets
 import uuid
-import shutil
 
+from app import config
 from app.schemas import (
     OcorrenciaCreate,
     OcorrenciaResponse,
@@ -23,14 +25,38 @@ from app.schemas import (
     FuncionarioUpdateStatus
 )
 from app.database import engine, Base, get_db, SessionLocal
-from app.models import OcorrenciaModel, FuncionarioModel
+from app.models import OcorrenciaModel, FuncionarioModel, ClienteModel, formatar_telefone
+from app.clientes import obter_ou_criar_cliente
+from app.enderecos import separar_endereco
+from app.migracao import migrar_para_tres_tabelas
 from app.bot_service import processar_mensagem
 from app.chat_page import HTML_CHAT
+from app.whatsapp import router as whatsapp_router
+from app.seguranca import (
+    gerar_hash_senha,
+    verificar_senha,
+    proteger_senhas_antigas,
+    criar_token,
+    exigir_funcionario,
+    exigir_administrador,
+    funcionario_opcional,
+    exigir_login_se_simulador_desligado,
+    login_bloqueado,
+    registrar_falha_login,
+    limpar_falhas_login,
+    buscar_funcionario_por_email,
+)
+
+# Se existir um banco no formato antigo (2 tabelas), converte para o novo (3 tabelas)
+migrar_para_tres_tabelas()
 
 # Criação automática das tabelas no SQLite ao iniciar a aplicação
 Base.metadata.create_all(bind=engine)
 
-# Garantir que a tabela funcionarios tenha a coluna status e os 3 administradores principais
+# Força mínima da senha: 8 caracteres, com letra maiúscula, minúscula e número
+REGEX_SENHA_FORTE = re.compile(r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$")
+
+
 def popular_banco_se_vazio():
     db = SessionLocal()
     try:
@@ -43,12 +69,26 @@ def popular_banco_se_vazio():
             Base.metadata.create_all(bind=engine)
 
         if db.query(FuncionarioModel).count() == 0:
+            # Senha dos administradores criados agora: a do ambiente, a de teste (só no computador,
+            # com o simulador ligado) ou, em produção sem senha definida, uma aleatória mostrada no log.
+            if config.ADMIN_SENHA_INICIAL:
+                senha_inicial = config.ADMIN_SENHA_INICIAL
+            elif config.SIMULADOR_ATIVO:
+                senha_inicial = "Sertao2026"
+            else:
+                senha_inicial = secrets.token_urlsafe(12) + "aA1"
+                print("=" * 60)
+                print("[seguranca] Administradores criados. Senha inicial gerada (anote e troque):")
+                print(f"            {senha_inicial}")
+                print("=" * 60)
+            senha_protegida = gerar_hash_senha(senha_inicial)
+
             funcionarios_iniciais = [
                 FuncionarioModel(
                     nome="Fabricio de Abreu",
                     matricula="202302",
                     email="fabricio@sertao.rs.gov.br",
-                    senha="Sertao2026",
+                    senha=senha_protegida,
                     cargo="Administrador",
                     status="Aprovado"
                 ),
@@ -56,7 +96,7 @@ def popular_banco_se_vazio():
                     nome="Patrick Telo Irschlinger",
                     matricula="202303",
                     email="patrick@sertao.rs.gov.br",
-                    senha="Sertao2026",
+                    senha=senha_protegida,
                     cargo="Administrador",
                     status="Aprovado"
                 ),
@@ -64,62 +104,56 @@ def popular_banco_se_vazio():
                     nome="Prefeitura Municipal de Sertão",
                     matricula="10001",
                     email="prefeitura@sertao.rs.gov.br",
-                    senha="Sertao2026",
+                    senha=senha_protegida,
                     cargo="Administrador",
                     status="Aprovado"
                 ),
-                FuncionarioModel(
-                    nome="Lucas Almeida (Setor de Obras)",
-                    matricula="20450",
-                    email="lucas@sertao.rs.gov.br",
-                    senha="Sertao2026",
-                    cargo="Servidor Municipal",
-                    status="Pendente"
-                ),
             ]
+            if config.SEMEAR_EXEMPLOS:
+                funcionarios_iniciais.append(
+                    FuncionarioModel(
+                        nome="Lucas Almeida (Setor de Obras)",
+                        matricula="20450",
+                        email="lucas@sertao.rs.gov.br",
+                        senha=senha_protegida,
+                        cargo="Servidor Municipal",
+                        status="Pendente"
+                    )
+                )
             db.add_all(funcionarios_iniciais)
             db.commit()
 
-        if db.query(OcorrenciaModel).count() == 0:
+        # Banco antigo: senhas que estavam em texto puro passam a ser guardadas protegidas
+        proteger_senhas_antigas(db)
+
+        if config.SEMEAR_EXEMPLOS and db.query(OcorrenciaModel).count() == 0:
             exemplos = [
-                OcorrenciaModel(
-                    protocolo="CMS-2026-0001",
-                    cidadao_nome="Maria Oliveira",
-                    cidadao_telefone="(54) 99123-4567",
-                    categoria=CategoriaProblema.ILUMINACAO.value,
-                    descricao="Três postes seguidos com lâmpadas queimadas na rua principal do bairro, deixando o trecho muito escuro à noite.",
-                    localizacao="Av. Getúlio Vargas, Centro - Sertão/RS",
-                    fotos="",
-                    status=StatusOcorrencia.PENDENTE.value,
-                    prioridade="ALTA",
-                    criado_em=datetime.now()
-                ),
-                OcorrenciaModel(
-                    protocolo="CMS-2026-0002",
-                    cidadao_nome="João Silva",
-                    cidadao_telefone="(54) 99876-5432",
-                    categoria=CategoriaProblema.PAVIMENTACAO.value,
-                    descricao="Buraco grande na pista próximo à esquina da praça central, dificultando a passagem dos carros.",
-                    localizacao="Rua Flores da Cunha, Centro - Sertão/RS",
-                    fotos="https://images.unsplash.com/photo-1515162816999-a0c47dc192f7?w=500",
-                    status=StatusOcorrencia.EM_ANDAMENTO.value,
-                    prioridade="ALTA",
-                    criado_em=datetime.now()
-                ),
-                OcorrenciaModel(
-                    protocolo="CMS-2026-0003",
-                    cidadao_nome="Carlos Ferreira",
-                    cidadao_telefone="(54) 99345-6789",
-                    categoria=CategoriaProblema.LIMPEZA.value,
-                    descricao="Acúmulo de galhos e entulhos na calçada após a chuva da última semana.",
-                    localizacao="Rua Sete de Setembro, Bairro São José - Sertão/RS",
-                    fotos="",
-                    status=StatusOcorrencia.CONCLUIDO.value,
-                    prioridade="BAIXA",
-                    criado_em=datetime.now()
-                ),
+                ("Maria Oliveira", "(54) 99123-4567", "CMS-2026-0001", CategoriaProblema.ILUMINACAO,
+                 "Três postes seguidos com lâmpadas queimadas na rua principal do bairro, deixando o trecho muito escuro à noite.",
+                 dict(rua="Av. Getúlio Vargas", numero="s/n", bairro="Centro"),
+                 "", StatusOcorrencia.PENDENTE, "ALTA"),
+                ("João Silva", "(54) 99876-5432", "CMS-2026-0002", CategoriaProblema.PAVIMENTACAO,
+                 "Buraco grande na pista próximo à esquina da praça central, dificultando a passagem dos carros.",
+                 dict(rua="Rua Flores da Cunha", numero="420", bairro="Centro", complemento="Esquina da praça central"),
+                 "https://images.unsplash.com/photo-1515162816999-a0c47dc192f7?w=500", StatusOcorrencia.EM_ANDAMENTO, "ALTA"),
+                ("Carlos Ferreira", "(54) 99345-6789", "CMS-2026-0003", CategoriaProblema.LIMPEZA,
+                 "Acúmulo de galhos e entulhos na calçada após a chuva da última semana.",
+                 dict(rua="Rua Sete de Setembro", numero="115", bairro="São José"),
+                 "", StatusOcorrencia.CONCLUIDO, "BAIXA"),
             ]
-            db.add_all(exemplos)
+            for nome, telefone, protocolo, categoria, descricao, endereco, fotos, status, prioridade in exemplos:
+                cliente = obter_ou_criar_cliente(db, nome, telefone)
+                db.add(OcorrenciaModel(
+                    protocolo=protocolo,
+                    cliente_id=cliente.id,
+                    categoria=categoria.value,
+                    descricao=descricao,
+                    fotos=fotos,
+                    status=status.value,
+                    prioridade=prioridade,
+                    criado_em=datetime.now(),
+                    **endereco,
+                ))
             db.commit()
     finally:
         db.close()
@@ -129,21 +163,43 @@ popular_banco_se_vazio()
 app = FastAPI(
     title="ComunicaSertão - API de Ocorrências",
     description="Back-end para recebimento de chamados via WhatsApp e integração com o Dashboard da Prefeitura de Sertão - RS.",
-    version="1.0.0"
+    version="1.0.0",
+    # Na internet a documentação automática fica desligada (DOCS_ATIVO=0)
+    docs_url="/docs" if config.DOCS_ATIVO else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if config.DOCS_ATIVO else None,
 )
 
-# Configuração de CORS para permitir que o Front-end em React consuma a API
+# CORS: só os endereços listados podem chamar a API pelo navegador (o painel local em desenvolvimento).
+# O login usa um token no cabeçalho, sem cookies.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=config.ORIGENS_PERMITIDAS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Proteção para quando o sistema é aberto na internet por um túnel temporário (testes).
+# Pedidos que chegam por um endereço público só podem usar o webhook do WhatsApp.
+# O painel e o simulador continuam funcionando em 127.0.0.1 / localhost.
+# Na hospedagem definitiva (Railway), o login protege as rotas e esta trava é desligada
+# com EXPOR_PAINEL_NA_INTERNET=1.
+@app.middleware("http")
+async def limitar_acesso_publico(request, call_next):
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    local = host in ("127.0.0.1", "localhost", "[::1]", "testserver")
+    if not local and os.getenv("EXPOR_PAINEL_NA_INTERNET") != "1" and request.url.path != "/webhook/whatsapp":
+        return JSONResponse(status_code=404, content={"detail": "Não encontrado"})
+    return await call_next(request)
+
+
+# Rotas do WhatsApp (webhook da API oficial da Meta)
+app.include_router(whatsapp_router)
+
 # Garantir existência e montar pasta de arquivos de uploads
-os.makedirs("uploads", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+os.makedirs(config.UPLOADS_DIR, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=config.UPLOADS_DIR), name="uploads")
 
 
 def buscar_por_id_ou_protocolo(identificador: str, db: Session) -> OcorrenciaModel:
@@ -157,25 +213,42 @@ def buscar_por_id_ou_protocolo(identificador: str, db: Session) -> OcorrenciaMod
     return ocorrencia
 
 
-@app.get("/", tags=["Status"])
-def root():
-    return {
-        "sistema": "ComunicaSertão API",
-        "status": "online",
-        "banco_de_dados": "SQLite (comunicasertao.db)",
-        "simulador_chat": "/chat",
-        "documentacao": "/docs"
-    }
+FRONTEND_DIR = os.getenv("PAINEL_DIST", os.path.join("painel-prefeitura", "dist"))
+SERVIR_PAINEL = config.ligado("SERVIR_PAINEL", False) and os.path.isdir(FRONTEND_DIR)
 
+if not SERVIR_PAINEL:
+    @app.get("/", tags=["Status"])
+    def root():
+        return {
+            "sistema": "ComunicaSertão API",
+            "status": "online",
+            "banco_de_dados": "SQLite (comunicasertao.db)",
+            "simulador_chat": "/chat" if config.SIMULADOR_ATIVO else "desligado",
+            "documentacao": "/docs" if config.DOCS_ATIVO else "desligada"
+        }
+
+
+@app.get("/saude", tags=["Status"])
+def saude():
+    """Usada pela hospedagem para saber se o sistema está de pé."""
+    return {"status": "ok"}
+
+
+# ----------------------------------------------------------------------------
+# Login e funcionários
+# ----------------------------------------------------------------------------
 @app.post("/auth/login", tags=["Funcionários (Login)"])
-def login_funcionario(credenciais: LoginRequest, db: Session = Depends(get_db)):
-    """Autentica um funcionário da prefeitura no painel administrativo."""
+def login_funcionario(credenciais: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    """Autentica um funcionário da prefeitura no painel administrativo e devolve o token de acesso."""
     email_limpo = credenciais.email.strip().lower()
-    funcionario = db.query(FuncionarioModel).filter(
-        func.lower(FuncionarioModel.email) == email_limpo
-    ).first()
 
-    if not funcionario or funcionario.senha != credenciais.senha:
+    if login_bloqueado(request, email_limpo):
+        raise HTTPException(status_code=429, detail="Muitas tentativas. Aguarde alguns minutos e tente de novo.")
+
+    funcionario = buscar_funcionario_por_email(db, email_limpo)
+
+    if not funcionario or not verificar_senha(credenciais.senha, funcionario.senha):
+        registrar_falha_login(request, email_limpo)
         raise HTTPException(status_code=401, detail="E-mail institucional ou senha incorretos.")
 
     if (funcionario.status or "Aprovado").lower() == "pendente":
@@ -190,41 +263,56 @@ def login_funcionario(credenciais: LoginRequest, db: Session = Depends(get_db)):
             detail="Este acesso foi bloqueado pelo Administrador do sistema."
         )
 
+    limpar_falhas_login(request, email_limpo)
     return {
         "mensagem": "Login realizado com sucesso",
+        "token": criar_token(funcionario.id),
         "funcionario": funcionario.to_dict()
     }
 
-@app.get("/funcionarios", tags=["Funcionários (Login)"])
+@app.get("/funcionarios", tags=["Funcionários (Login)"], dependencies=[Depends(exigir_administrador)])
 def listar_funcionarios(db: Session = Depends(get_db)):
-    """Lista todos os funcionários (aprovados e pendentes de aprovação)."""
+    """Lista todos os funcionários (aprovados e pendentes de aprovação). Somente administradores."""
     funcionarios = db.query(FuncionarioModel).order_by(FuncionarioModel.id.asc()).all()
     return [f.to_dict() for f in funcionarios]
 
 @app.post("/funcionarios", status_code=201, tags=["Funcionários (Login)"])
-def cadastrar_funcionario(dados: FuncionarioCreate, db: Session = Depends(get_db)):
-    """Registra uma nova solicitação de acesso de funcionário (fica Pendente até aprovação de um Admin)."""
+def cadastrar_funcionario(
+    dados: FuncionarioCreate,
+    db: Session = Depends(get_db),
+    quem_chama: Optional[FuncionarioModel] = Depends(funcionario_opcional),
+):
+    """Registra uma solicitação de acesso. Fica Pendente até um Administrador aprovar.
+    Só um administrador logado pode definir cargo e status na criação."""
     email_limpo = dados.email.strip().lower()
-    existente = db.query(FuncionarioModel).filter(
-        func.lower(FuncionarioModel.email) == email_limpo
-    ).first()
+    existente = buscar_funcionario_por_email(db, email_limpo)
     if existente:
         raise HTTPException(status_code=400, detail="Este e-mail institucional já possui solicitação ou acesso cadastrado.")
+
+    if not REGEX_SENHA_FORTE.match(dados.senha or ""):
+        raise HTTPException(
+            status_code=422,
+            detail="A senha precisa ter pelo menos 8 caracteres, com letra maiúscula, minúscula e número."
+        )
+
+    eh_admin = bool(quem_chama and (quem_chama.cargo or "").strip().lower() == "administrador")
+    cargo = (dados.cargo or "Servidor Municipal") if eh_admin else "Servidor Municipal"
+    status = (dados.status or "Pendente") if eh_admin else "Pendente"
 
     novo = FuncionarioModel(
         nome=dados.nome.strip(),
         matricula=dados.matricula.strip(),
         email=email_limpo,
-        senha=dados.senha,
-        cargo=dados.cargo or "Servidor Municipal",
-        status=dados.status or "Pendente"
+        senha=gerar_hash_senha(dados.senha),
+        cargo=cargo,
+        status=status
     )
     db.add(novo)
     db.commit()
     db.refresh(novo)
     return novo.to_dict()
 
-@app.patch("/funcionarios/{funcionario_id}/status", tags=["Funcionários (Login)"])
+@app.patch("/funcionarios/{funcionario_id}/status", tags=["Funcionários (Login)"], dependencies=[Depends(exigir_administrador)])
 def atualizar_status_funcionario(funcionario_id: int, payload: FuncionarioUpdateStatus, db: Session = Depends(get_db)):
     """Permite que os Administradores aprovem ou bloqueiem o acesso de um funcionário."""
     funcionario = db.query(FuncionarioModel).filter(FuncionarioModel.id == funcionario_id).first()
@@ -239,8 +327,14 @@ def atualizar_status_funcionario(funcionario_id: int, payload: FuncionarioUpdate
     return funcionario.to_dict()
 
 @app.delete("/funcionarios/{funcionario_id}", tags=["Funcionários (Login)"])
-def remover_funcionario(funcionario_id: int, db: Session = Depends(get_db)):
+def remover_funcionario(
+    funcionario_id: int,
+    db: Session = Depends(get_db),
+    admin: FuncionarioModel = Depends(exigir_administrador),
+):
     """Remove uma solicitação ou acesso de funcionário."""
+    if admin.id == funcionario_id:
+        raise HTTPException(status_code=400, detail="Você não pode remover o seu próprio acesso.")
     funcionario = db.query(FuncionarioModel).filter(FuncionarioModel.id == funcionario_id).first()
     if not funcionario:
         raise HTTPException(status_code=404, detail="Funcionário não encontrado")
@@ -248,37 +342,77 @@ def remover_funcionario(funcionario_id: int, db: Session = Depends(get_db)):
     db.commit()
     return {"mensagem": "Funcionário removido com sucesso"}
 
-@app.get("/chat", response_class=HTMLResponse, tags=["Simulador WhatsApp"])
-def chat_visual():
-    """Interface web visual estilo WhatsApp para demonstrar o fluxo conversacional."""
-    return HTMLResponse(content=HTML_CHAT)
 
-@app.get("/ocorrencias", response_model=List[OcorrenciaResponse], tags=["Ocorrências"])
+# ----------------------------------------------------------------------------
+# Simulador de conversa (só no computador; na internet fica desligado)
+# ----------------------------------------------------------------------------
+if config.SIMULADOR_ATIVO:
+    @app.get("/chat", response_class=HTMLResponse, tags=["Simulador WhatsApp"])
+    def chat_visual():
+        """Interface web visual estilo WhatsApp para demonstrar o fluxo conversacional."""
+        return HTMLResponse(content=HTML_CHAT)
+
+    @app.post("/simulador/chat", tags=["Simulador WhatsApp"])
+    def simular_chat(dados: MensagemSimulador, db: Session = Depends(get_db)):
+        """
+        Simulador interativo para testar o bot de WhatsApp.
+        As mensagens enviadas pelo cidadão gravam as ocorrências diretamente no banco de dados.
+        """
+        resposta = processar_mensagem(
+            telefone=dados.telefone,
+            texto=dados.mensagem,
+            url_foto=dados.url_foto,
+            db_session=db
+        )
+        return {
+            "telefone": dados.telefone,
+            "mensagem_enviada": dados.mensagem,
+            "resposta_bot": resposta
+        }
+
+
+# ----------------------------------------------------------------------------
+# Ocorrências, clientes e indicadores (exigem login)
+# ----------------------------------------------------------------------------
+@app.get("/ocorrencias", response_model=List[OcorrenciaResponse], tags=["Ocorrências"], dependencies=[Depends(exigir_funcionario)])
 def listar_ocorrencias(db: Session = Depends(get_db)):
     """Retorna todas as ocorrências cadastradas para o dashboard da prefeitura."""
     ocorrencias = db.query(OcorrenciaModel).order_by(OcorrenciaModel.id.desc()).all()
     return [o.to_dict() for o in ocorrencias]
 
-@app.get("/ocorrencias/{identificador}", response_model=OcorrenciaResponse, tags=["Ocorrências"])
+@app.get("/ocorrencias/{identificador}", response_model=OcorrenciaResponse, tags=["Ocorrências"], dependencies=[Depends(exigir_funcionario)])
 def obter_ocorrencia(identificador: str, db: Session = Depends(get_db)):
     """Busca uma ocorrência específica pelo ID numérico ou código de protocolo."""
     ocorrencia = buscar_por_id_ou_protocolo(identificador, db)
     return ocorrencia.to_dict()
 
-@app.post("/ocorrencias", response_model=OcorrenciaResponse, status_code=201, tags=["Ocorrências"])
+@app.post("/ocorrencias", response_model=OcorrenciaResponse, status_code=201, tags=["Ocorrências"], dependencies=[Depends(exigir_funcionario)])
 def criar_ocorrencia(dados: OcorrenciaCreate, db: Session = Depends(get_db)):
-    """Cria uma nova ocorrência manualmente pelo painel da prefeitura ou API."""
+    """Cria uma nova ocorrência manualmente pelo painel da prefeitura."""
     total = db.query(OcorrenciaModel).count() + 1
     protocolo = f"CMS-2026-{total:04d}"
     fotos_str = ",".join(dados.fotos) if dados.fotos else ""
 
+    # Endereço do problema: usa os campos separados; se vier só o texto único, separa automaticamente
+    rua, numero, bairro = (dados.rua or "").strip(), (dados.numero or "").strip() or None, (dados.bairro or "").strip() or None
+    if not rua:
+        rua, numero_texto, bairro_texto = separar_endereco(dados.localizacao)
+        numero, bairro = numero or numero_texto, bairro or bairro_texto
+
+    cliente = obter_ou_criar_cliente(db, dados.cidadao_nome, dados.cidadao_telefone)
+
     nova = OcorrenciaModel(
         protocolo=protocolo,
-        cidadao_nome=dados.cidadao_nome,
-        cidadao_telefone=dados.cidadao_telefone,
+        cliente_id=cliente.id,
         categoria=dados.categoria,
         descricao=dados.descricao,
-        localizacao=dados.localizacao,
+        rua=rua,
+        numero=numero,
+        bairro=bairro,
+        complemento=(dados.complemento or "").strip() or None,
+        cep=(dados.cep or "").strip() or None,
+        cidade=(dados.cidade or "Sertão").strip(),
+        estado=(dados.estado or "RS").strip().upper(),
         fotos=fotos_str,
         status=StatusOcorrencia.PENDENTE.value,
         prioridade=dados.prioridade or "MÉDIA"
@@ -288,7 +422,7 @@ def criar_ocorrencia(dados: OcorrenciaCreate, db: Session = Depends(get_db)):
     db.refresh(nova)
     return nova.to_dict()
 
-@app.patch("/ocorrencias/{identificador}/status", response_model=OcorrenciaResponse, tags=["Ocorrências"])
+@app.patch("/ocorrencias/{identificador}/status", response_model=OcorrenciaResponse, tags=["Ocorrências"], dependencies=[Depends(exigir_funcionario)])
 def atualizar_status(identificador: str, payload: OcorrenciaUpdateStatus, db: Session = Depends(get_db)):
     """Permite alterar o status no Dashboard (Pendente, Em Andamento, Concluído, Cancelado)."""
     ocorrencia = buscar_por_id_ou_protocolo(identificador, db)
@@ -297,7 +431,7 @@ def atualizar_status(identificador: str, payload: OcorrenciaUpdateStatus, db: Se
     db.refresh(ocorrencia)
     return ocorrencia.to_dict()
 
-@app.patch("/ocorrencias/{identificador}/prioridade", response_model=OcorrenciaResponse, tags=["Ocorrências"])
+@app.patch("/ocorrencias/{identificador}/prioridade", response_model=OcorrenciaResponse, tags=["Ocorrências"], dependencies=[Depends(exigir_funcionario)])
 def atualizar_prioridade(identificador: str, payload: OcorrenciaUpdatePrioridade, db: Session = Depends(get_db)):
     """Permite alterar a prioridade do chamado no Dashboard (BAIXA, MÉDIA, ALTA)."""
     ocorrencia = buscar_por_id_ou_protocolo(identificador, db)
@@ -306,7 +440,7 @@ def atualizar_prioridade(identificador: str, payload: OcorrenciaUpdatePrioridade
     db.refresh(ocorrencia)
     return ocorrencia.to_dict()
 
-@app.get("/estatisticas", tags=["Dashboard"])
+@app.get("/estatisticas", tags=["Dashboard"], dependencies=[Depends(exigir_funcionario)])
 def obter_estatisticas(db: Session = Depends(get_db)):
     """Retorna os indicadores consolidados para a tela inicial do Dashboard."""
     ocorrencias = db.query(OcorrenciaModel).order_by(OcorrenciaModel.id.desc()).all()
@@ -343,78 +477,82 @@ def obter_estatisticas(db: Session = Depends(get_db)):
         "recentes": lista[:5]
     }
 
-@app.get("/cidadaos", tags=["Dashboard"])
+@app.get("/cidadaos", tags=["Dashboard"], dependencies=[Depends(exigir_funcionario)])
 def listar_cidadaos(db: Session = Depends(get_db)):
     """Agrupa os cidadãos que já abriram chamados no sistema para a aba Cidadãos do painel."""
-    ocorrencias = db.query(OcorrenciaModel).order_by(OcorrenciaModel.id.desc()).all()
-    mapa_cidadaos = {}
+    clientes = db.query(ClienteModel).order_by(ClienteModel.id.desc()).all()
+    resultado = []
+    for c in clientes:
+        if not c.ocorrencias:
+            continue
+        iniciais = "".join([parte[0].upper() for parte in c.nome.split()[:2] if parte]) or "CS"
+        email_base = c.nome.lower().split()[0] if c.nome.split() else "cidadao"
+        resultado.append({
+            "id": c.id,
+            "iniciais": iniciais,
+            "nome": c.nome,
+            "status": "Ativo",
+            "telefone": formatar_telefone(c.telefone),
+            "email": f"{email_base}@email.com",
+            "endereco": c.ocorrencias[-1].localizacao,  # local do chamado mais recente
+            "chamados": len(c.ocorrencias),
+            "cadastro": c.criado_em.strftime("%d/%m/%Y") if c.criado_em else "Recente"
+        })
+    return resultado
 
-    for o in ocorrencias:
-        chave = o.cidadao_telefone.strip() or o.cidadao_nome.strip()
-        if chave not in mapa_cidadaos:
-            iniciais = "".join([parte[0].upper() for parte in o.cidadao_nome.split()[:2] if parte]) or "CS"
-            email_base = o.cidadao_nome.lower().split()[0] if o.cidadao_nome.split() else "cidadao"
-            mapa_cidadaos[chave] = {
-                "id": len(mapa_cidadaos) + 1,
-                "iniciais": iniciais,
-                "nome": o.cidadao_nome,
-                "status": "Ativo",
-                "telefone": o.cidadao_telefone,
-                "email": f"{email_base}@email.com",
-                "endereco": o.localizacao,
-                "chamados": 1,
-                "cadastro": o.criado_em.strftime("%d/%m/%Y") if o.criado_em else "Recente"
-            }
-        else:
-            mapa_cidadaos[chave]["chamados"] += 1
 
-    return list(mapa_cidadaos.values())
+@app.get("/clientes", tags=["Clientes"], dependencies=[Depends(exigir_funcionario)])
+def listar_clientes(db: Session = Depends(get_db)):
+    """Lista os clientes (cidadãos) cadastrados, com a quantidade de chamados de cada um."""
+    clientes = db.query(ClienteModel).order_by(ClienteModel.id.asc()).all()
+    return [{**c.to_dict(), "chamados": len(c.ocorrencias)} for c in clientes]
 
-@app.post("/webhook/whatsapp", tags=["WhatsApp"])
-def webhook_whatsapp(payload: dict):
-    """Ponto de entrada para receber webhooks oficiais da API do WhatsApp."""
-    print(f"Payload recebido do WhatsApp: {payload}")
-    return {"status": "recebido"}
 
-@app.post("/simulador/chat", tags=["Simulador WhatsApp"])
-def simular_chat(dados: MensagemSimulador, db: Session = Depends(get_db)):
-    """
-    Simulador interativo para testar o bot de WhatsApp.
-    As mensagens enviadas pelo cidadão gravam as ocorrências diretamente no banco de dados.
-    """
-    resposta = processar_mensagem(
-        telefone=dados.telefone,
-        texto=dados.mensagem,
-        url_foto=dados.url_foto,
-        db_session=db
-    )
-    return {
-        "telefone": dados.telefone,
-        "mensagem_enviada": dados.mensagem,
-        "resposta_bot": resposta
-    }
+# ----------------------------------------------------------------------------
+# Envio de fotos
+# ----------------------------------------------------------------------------
+def _formato_de_imagem(inicio: bytes) -> Optional[str]:
+    """Confere o conteúdo do arquivo (não só o nome): JPEG, PNG ou WEBP."""
+    if inicio.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if inicio.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if inicio[:4] == b"RIFF" and inicio[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
-@app.post("/upload/foto", tags=["Uploads"])
+
+@app.post("/upload/foto", tags=["Uploads"], dependencies=[Depends(exigir_login_se_simulador_desligado)])
 async def upload_foto(arquivo: UploadFile = File(...)):
     """
-    Recebe uma foto enviada pelo cidadão (via WhatsApp ou tela de chat)
-    e armazena localmente gerando a URL para exibição no Dashboard.
+    Recebe uma foto (painel ou simulador) e armazena gerando a URL para exibição no Dashboard.
+    Aceita JPG, PNG e WEBP de até 5 MB, conferindo o conteúdo real do arquivo.
     """
-    ext = os.path.splitext(arquivo.filename)[1].lower()
-    if ext not in [".jpg", ".jpeg", ".png", ".webp"]:
+    conteudo = await arquivo.read(config.TAMANHO_MAX_FOTO + 1)
+    if len(conteudo) > config.TAMANHO_MAX_FOTO:
+        raise HTTPException(status_code=413, detail="A foto é maior que 5 MB.")
+
+    extensao = _formato_de_imagem(conteudo[:16])
+    if not extensao:
         raise HTTPException(
-            status_code=400, 
-            detail="Formato de imagem inválido. Formatos aceitos: JPG, JPEG, PNG, WEBP."
+            status_code=400,
+            detail="Formato de imagem inválido. Formatos aceitos: JPG, PNG, WEBP."
         )
 
-    nome_arquivo = f"foto_{uuid.uuid4().hex[:10]}{ext}"
-    caminho = os.path.join("uploads", nome_arquivo)
-
-    with open(caminho, "wb") as buffer:
-        shutil.copyfileobj(arquivo.file, buffer)
+    nome_arquivo = f"foto_{uuid.uuid4().hex[:16]}{extensao}"
+    with open(os.path.join(config.UPLOADS_DIR, nome_arquivo), "wb") as destino:
+        destino.write(conteudo)
 
     return {
         "mensagem": "Foto salva com sucesso!",
         "url": f"/uploads/{nome_arquivo}",
         "filename": nome_arquivo
     }
+
+
+# ----------------------------------------------------------------------------
+# Painel da prefeitura (arquivos prontos do React), servido junto com a API.
+# Deve ficar por último: responde a qualquer endereço que as rotas acima não tratam.
+# ----------------------------------------------------------------------------
+if SERVIR_PAINEL:
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="painel")

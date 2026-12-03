@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List
 from datetime import datetime
 from enum import Enum
@@ -46,13 +46,28 @@ class Cidadao(BaseModel):
 class OcorrenciaBase(BaseModel):
     categoria: str
     descricao: str = Field(..., description="Descrição detalhada do problema")
-    localizacao: str = Field(..., description="Endereço ou bairro em Sertão - RS")
     fotos: List[str] = Field(default=[], description="URLs das fotos anexadas")
     prioridade: Optional[str] = Field(default="MÉDIA", description="Prioridade do chamado")
 
 class OcorrenciaCreate(OcorrenciaBase):
     cidadao_nome: str
     cidadao_telefone: str
+    # Endereço do problema. Envie os campos separados (rua, numero, bairro...)
+    # ou, por compatibilidade, apenas 'localizacao' em texto único.
+    localizacao: Optional[str] = Field(default=None, description="Endereço em texto único (alternativa aos campos abaixo)")
+    rua: Optional[str] = Field(default=None, example="Rua Flores da Cunha")
+    numero: Optional[str] = Field(default=None, example="420")
+    bairro: Optional[str] = Field(default=None, example="Centro")
+    complemento: Optional[str] = Field(default=None, description="Ponto de referência", example="Em frente à praça")
+    cep: Optional[str] = Field(default=None, example="99170-000")
+    cidade: Optional[str] = Field(default="Sertão")
+    estado: Optional[str] = Field(default="RS", max_length=2)
+
+    @model_validator(mode="after")
+    def exigir_endereco(self):
+        if not (self.rua or "").strip() and not (self.localizacao or "").strip():
+            raise ValueError("Informe o endereço do problema (rua ou localizacao).")
+        return self
 
 class OcorrenciaUpdateStatus(BaseModel):
     status: str
@@ -64,6 +79,14 @@ class OcorrenciaResponse(BaseModel):
     id: str
     numeric_id: int
     protocolo: str
+    cliente_id: int
+    rua: str
+    numero: Optional[str] = None
+    bairro: Optional[str] = None
+    complemento: Optional[str] = None
+    cep: Optional[str] = None
+    cidade: str
+    estado: str
     autor: str
     cidadao_nome: str
     cidadao_telefone: str

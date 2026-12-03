@@ -1,20 +1,75 @@
-export const API_URL = 'http://127.0.0.1:8000';
+// Endereço da API.
+// - No computador (npm run dev): http://127.0.0.1:8000
+// - Na internet (painel publicado junto com a API): o próprio endereço do site ('' = mesmo endereço)
+// Pode ser trocado definindo VITE_API_URL ao gerar o painel.
+export const API_URL =
+  import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://127.0.0.1:8000' : '');
+
+// O token de acesso fica guardado só enquanto a aba do navegador estiver aberta.
+const CHAVE_TOKEN = 'comunica_sertao_token';
+
+function lerToken() {
+  try {
+    return sessionStorage.getItem(CHAVE_TOKEN) || '';
+  } catch {
+    return '';
+  }
+}
+
+function salvarToken(token) {
+  try {
+    sessionStorage.setItem(CHAVE_TOKEN, token);
+  } catch {
+    // Sem armazenamento disponível: o login vale só até recarregar a página
+  }
+}
+
+export function sairDaApi() {
+  try {
+    sessionStorage.removeItem(CHAVE_TOKEN);
+  } catch {
+    // Ignora
+  }
+}
+
+// Chamada à API com o token de acesso. Se a API disser que a sessão não vale mais (401),
+// o painel é avisado para voltar à tela de login.
+async function chamarApi(caminho, opcoes = {}) {
+  const cabecalhos = { ...(opcoes.headers || {}) };
+  const token = lerToken();
+  if (token) {
+    cabecalhos.Authorization = `Bearer ${token}`;
+  }
+
+  const resposta = await fetch(`${API_URL}${caminho}`, { ...opcoes, headers: cabecalhos });
+
+  if (resposta.status === 401 && token && caminho !== '/auth/login') {
+    sairDaApi();
+    window.dispatchEvent(new Event('comunica:sessao-expirada'));
+  }
+  return resposta;
+}
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 export async function autenticarFuncionario(email, senha) {
-  const response = await fetch(`${API_URL}/auth/login`, {
+  const response = await chamarApi('/auth/login', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: JSON_HEADERS,
     body: JSON.stringify({ email, senha }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data.detail || 'E-mail institucional ou senha incorretos.');
   }
+  if (data.token) {
+    salvarToken(data.token);
+  }
   return data;
 }
 
 export async function buscarFuncionarios() {
-  const response = await fetch(`${API_URL}/funcionarios`);
+  const response = await chamarApi('/funcionarios');
   if (!response.ok) {
     throw new Error('Erro ao buscar lista de funcionários');
   }
@@ -22,9 +77,9 @@ export async function buscarFuncionarios() {
 }
 
 export async function cadastrarFuncionario(dados) {
-  const response = await fetch(`${API_URL}/funcionarios`, {
+  const response = await chamarApi('/funcionarios', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: JSON_HEADERS,
     body: JSON.stringify(dados),
   });
   const data = await response.json().catch(() => ({}));
@@ -38,9 +93,9 @@ export async function atualizarStatusFuncionario(id, status, cargo = null) {
   const payload = { status };
   if (cargo) payload.cargo = cargo;
 
-  const response = await fetch(`${API_URL}/funcionarios/${id}/status`, {
+  const response = await chamarApi(`/funcionarios/${id}/status`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: JSON_HEADERS,
     body: JSON.stringify(payload),
   });
   if (!response.ok) {
@@ -50,7 +105,7 @@ export async function atualizarStatusFuncionario(id, status, cargo = null) {
 }
 
 export async function removerFuncionario(id) {
-  const response = await fetch(`${API_URL}/funcionarios/${id}`, {
+  const response = await chamarApi(`/funcionarios/${id}`, {
     method: 'DELETE',
   });
   if (!response.ok) {
@@ -60,7 +115,7 @@ export async function removerFuncionario(id) {
 }
 
 export async function buscarChamados() {
-  const response = await fetch(`${API_URL}/ocorrencias`);
+  const response = await chamarApi('/ocorrencias');
   if (!response.ok) {
     throw new Error('Erro ao buscar chamados da API');
   }
@@ -68,9 +123,9 @@ export async function buscarChamados() {
 }
 
 export async function criarChamado(dados) {
-  const response = await fetch(`${API_URL}/ocorrencias`, {
+  const response = await chamarApi('/ocorrencias', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: JSON_HEADERS,
     body: JSON.stringify(dados),
   });
   if (!response.ok) {
@@ -80,9 +135,9 @@ export async function criarChamado(dados) {
 }
 
 export async function atualizarStatusChamado(id, status) {
-  const response = await fetch(`${API_URL}/ocorrencias/${encodeURIComponent(id)}/status`, {
+  const response = await chamarApi(`/ocorrencias/${encodeURIComponent(id)}/status`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: JSON_HEADERS,
     body: JSON.stringify({ status }),
   });
   if (!response.ok) {
@@ -92,9 +147,9 @@ export async function atualizarStatusChamado(id, status) {
 }
 
 export async function atualizarPrioridadeChamado(id, prioridade) {
-  const response = await fetch(`${API_URL}/ocorrencias/${encodeURIComponent(id)}/prioridade`, {
+  const response = await chamarApi(`/ocorrencias/${encodeURIComponent(id)}/prioridade`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: JSON_HEADERS,
     body: JSON.stringify({ prioridade }),
   });
   if (!response.ok) {
@@ -107,7 +162,7 @@ export async function enviarFotoChamado(arquivo) {
   const formData = new FormData();
   formData.append('arquivo', arquivo);
 
-  const response = await fetch(`${API_URL}/upload/foto`, {
+  const response = await chamarApi('/upload/foto', {
     method: 'POST',
     body: formData,
   });
@@ -118,7 +173,7 @@ export async function enviarFotoChamado(arquivo) {
 }
 
 export async function buscarCidadaos() {
-  const response = await fetch(`${API_URL}/cidadaos`);
+  const response = await chamarApi('/cidadaos');
   if (!response.ok) {
     throw new Error('Erro ao buscar cidadãos');
   }

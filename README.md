@@ -5,7 +5,7 @@ Projeto de TCC do IFRS – Campus Sertão. A ideia é ajudar os moradores de Ser
 **Equipe:** Fabricio Cardoso de Abreu (parte interna do sistema e conversa automática) e Patrick Telo Irschlinger (telas do painel da prefeitura).
 **Orientadora:** Caroline Guterres Silva.
 
-> Esta é uma versão de teste, que funciona no próprio computador. Ela ainda **não está ligada ao WhatsApp**. Para testar a conversa, use o simulador no navegador.
+> Esta é uma versão de teste, que funciona no próprio computador. Para testar a conversa, use o simulador no navegador. A ligação com o WhatsApp existe no código, mas só funciona depois de configurar a conta da Meta. O passo a passo está em [GUIA_WHATSAPP.md](GUIA_WHATSAPP.md).
 
 ## Como rodar (Windows)
 
@@ -50,7 +50,7 @@ Use apenas informações inventadas.
 
 ## O que ainda falta
 
-- Ligar o sistema ao WhatsApp.
+- Testar e colocar o WhatsApp em uso real, com conta verificada da Meta.
 - Melhorar a segurança. Hoje, nem toda área do sistema exige senha, e as senhas ainda não são protegidas.
 - Corrigir erros que acontecem quando muitos pedidos são enviados ao mesmo tempo.
 - Conferir melhor os arquivos e as informações enviadas.
@@ -61,6 +61,18 @@ Use apenas informações inventadas.
 
 - `app`: parte interna do sistema, conversa automática e simulador.
 - `painel-prefeitura`: telas usadas pela prefeitura.
+
+## Colocar na internet
+
+Para o bot e o painel ficarem no ar o tempo todo, veja [GUIA_RAILWAY.md](GUIA_RAILWAY.md). Na internet o sistema exige login em todas as rotas do painel e não usa o usuário de teste acima.
+
+## Banco de dados (3 tabelas)
+
+- `funcionarios`: quem trabalha na prefeitura e usa o painel.
+- `clientes`: os cidadãos que abrem pedidos (nome e telefone, sem repetir).
+- `ocorrencias`: os pedidos. Cada um pertence a um cliente e guarda o endereço do problema separado em rua, número, bairro, cidade, estado, CEP e ponto de referência.
+
+Se o sistema encontrar um banco do formato antigo, ele converte sozinho ao iniciar e guarda uma cópia de segurança (arquivo `.bak`) ao lado do banco.
 
 ## Programas usados
 

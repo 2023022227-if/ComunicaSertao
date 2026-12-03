@@ -13,7 +13,7 @@ import HistoricoNotificacoes from './components/HistoricoNotificacoes';
 import Login from './components/Login';
 import Cadastro from './components/Cadastro';
 import EsqueceuSenha from './components/EsqueceuSenha';
-import { buscarChamados, atualizarStatusChamado, atualizarPrioridadeChamado } from './api';
+import { buscarChamados, atualizarStatusChamado, atualizarPrioridadeChamado, sairDaApi } from './api';
 
 const secretariasPadrao = [
   {
@@ -208,7 +208,7 @@ export default function App() {
   const carregarChamadosApi = async () => {
     try {
       const listaApi = await buscarChamados();
-      if (Array.isArray(listaApi) && listaApi.length > 0) {
+      if (Array.isArray(listaApi)) {
         setChamados((prev) => {
           const mapeados = listaApi.map((item) => ({
             id: item.id || item.protocolo,
@@ -236,11 +236,13 @@ export default function App() {
     }
   };
 
+  // Os chamados só são buscados depois do login (a API exige o token de acesso)
   useEffect(() => {
+    if (!autenticado) return undefined;
     carregarChamadosApi();
     const timer = setInterval(carregarChamadosApi, 2500);
     return () => clearInterval(timer);
-  }, []);
+  }, [autenticado]);
 
   const navegarAuth = (novaTela) => {
     setTelaAuth(novaTela);
@@ -373,6 +375,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    sairDaApi();
     setAutenticado(false);
     setTelaAuth('login');
     setChamadoSelecionado(null);
@@ -387,6 +390,13 @@ export default function App() {
       chamadoOrigem: null
     });
   };
+
+  // Se o servidor disser que a sessão venceu, volta para a tela de login
+  useEffect(() => {
+    const aoExpirar = () => handleLogout();
+    window.addEventListener('comunica:sessao-expirada', aoExpirar);
+    return () => window.removeEventListener('comunica:sessao-expirada', aoExpirar);
+  }, []);
 
   const handleAbrirPerfil = () => {
     navegarPagina('configuracoes', { abaConfiguracoes: 'Perfil' });
